@@ -309,6 +309,14 @@ function race10(){
   const c = LS.get('race10', null), r = DATA.next.race;
   return c && validRace10(c.date) ? {name:c.name||'10 km', date:c.date, fixed:true} : {name:r.name, date:r.date, fixed:false};
 }
+/* Een training kan onder zijn detail naar een andere datum. De keuze staat in koers.moves, met de datum
+   uit het schema als sleutel. De training telt daarna mee in de week waarin hij valt. */
+const planDate = p => p.orig||p.date;
+const sesKey = p => (p.kt?'kt':'loop')+'|'+planDate(p)+'|'+p.title;
+function moved(p){
+  const to = LS.get('moves',{})[sesKey(p)], w = to && to!==p.date && DATA.weeks.find(x=>to>=x.from && to<=x.to);
+  return w ? Object.assign({}, p, {orig:p.date, date:to, day:DOW[dowOf(to)], week:w.n}) : p;
+}
 function buildNext(){
   const N = DATA.next, r = race10();
   const from0 = N.start, monday = addDays(r.date, -dowOf(r.date));
@@ -326,6 +334,13 @@ function buildNext(){
     DATA.weeks.push({n, from, to:addDays(from,6), km:Math.round(ps.reduce((a,p)=>a+p.seg.reduce((b,q)=>b+q.km,0),0)*10)/10,
       phase:t.phase, goal:t.goal, days:ps.length, role:t.role});
   });
+  const kmIn = {};
+  DATA.plan = DATA.plan.map(p=>{
+    const q = moved(p);
+    if(q.week!==p.week){ const v = p.seg.reduce((a,x)=>a+x.km,0); kmIn[p.week]=(kmIn[p.week]||0)-v; kmIn[q.week]=(kmIn[q.week]||0)+v; }
+    return q;
+  });
+  DATA.weeks = DATA.weeks.map(w=>kmIn[w.n] ? Object.assign({}, w, {km:Math.round((w.km+kmIn[w.n])*10)/10}) : w);
 }
 buildNext();
 /* de eerstvolgende wedstrijd, voor het aftellen bovenaan */
@@ -422,7 +437,7 @@ function planWithActual(){
     const map = bestAssign(ps, as);
     const weekOver = w.to < TODAY_ISO;
     ps.forEach((p,i)=>{
-      seen.add(p.date+'|'+p.title);
+      seen.add(sesKey(p));
       const act = map[i];
       const status = act ? 'done'
         : p.date === TODAY_ISO ? 'today'
@@ -432,7 +447,7 @@ function planWithActual(){
     });
   });
   DATA.plan.forEach(p=>{
-    if(seen.has(p.date+'|'+p.title)) return;
+    if(seen.has(sesKey(p))) return;
     out.push(Object.assign({}, p, {act:null, shifted:false,
       status: p.date<TODAY_ISO?'missed':(p.date===TODAY_ISO?'today':'todo')}));
   });
@@ -469,7 +484,7 @@ function strengthPlan(){
         left: light && ph>0 ? '4' : S.phases[ph].left, phase:S.phases[ph].name});
     });
   });
-  return out;
+  return out.map(moved);
 }
 function strengthWithActual(){
   const man = LS.get('ktdone', {}), acts = allActs().filter(a=>KTSPORT.has(a.sport)), used = new Set();
@@ -477,13 +492,13 @@ function strengthWithActual(){
   const wk = n => DATA.weeks.find(w=>w.n===n);
   /* eerst dezelfde dag, daarna een andere dag in dezelfde week */
   [true,false].forEach(same=>ps.forEach(p=>{
-    if(p.act || (!same && man[p.date])) return;
+    if(p.act || (!same && man[planDate(p)])) return;
     const w = wk(p.week);
     const a = acts.filter(a=>!used.has(a.id) && (same ? a.date===p.date : a.date>=w.from && a.date<=w.to))
       .sort((x,y)=>Math.abs(dayDiff(x.date,p.date))-Math.abs(dayDiff(y.date,p.date)))[0];
     if(a){ p.act = a; used.add(a.id); }
   }));
-  ps.forEach(p=>{ p.manual = !!man[p.date];
+  ps.forEach(p=>{ p.manual = !!man[planDate(p)];
     p.status = (p.act||p.manual) ? 'done' : p.date===TODAY_ISO ? 'today' : p.date>TODAY_ISO ? 'todo'
       : wk(p.week).to<TODAY_ISO ? 'missed' : 'open'; });
   return ps;
@@ -522,7 +537,7 @@ function strengthBlock(p, open, bare){
       ${exList(p)}
       <div class="note"><strong>Zwaarder worden.</strong> Haal je in alle sets het hoogste aantal herhalingen en houd je er nog ${p.left} over, neem dan de volgende keer 2 kg meer: aan elke kant een schijf van 1 kg. Lukt dat nog niet, doe dan eerst een set extra met het oude gewicht. Alle gewichten zijn inclusief stang en sluitingen (samen 2 kg). Bij pijn in je knie zak je minder diep of haal je gewicht eraf. Stop met de oefening als je knie dik wordt of op slot schiet en laat ernaar kijken.</div>
     </details>
-    ${p.date<=TODAY_ISO && !p.act?`<button class="btn${p.manual?' ghost':''}" data-ktdone="${p.date}">${p.manual?'Toch niet gedaan':'Krachttraining gedaan'}</button>`:''}
+    ${p.date<=TODAY_ISO && !p.act?`<button class="btn${p.manual?' ghost':''}" data-ktdone="${planDate(p)}">${p.manual?'Toch niet gedaan':'Krachttraining gedaan'}</button>`:''}
   </div>`;
 }
 
@@ -986,7 +1001,6 @@ const nl1 = v => v.toFixed(1).replace('.',',');
 const durTxt = min => { const m = Math.round(min); return m<60 ? m+' min' : Math.floor(m/60)+' u '+String(m%60).padStart(2,'0'); };
 const rangeTxt = w => { const a=parse(w.from), b=parse(w.to);
   return a.getDate()+(a.getMonth()===b.getMonth()?'':' '+MONTHS[a.getMonth()])+' t/m '+b.getDate()+' '+MONTHS[b.getMonth()]; };
-const sesKey = p => (p.kt?'kt':'loop')+'|'+p.date+'|'+p.title;
 const allSessions = () => planWithActual().concat(strengthWithActual()).sort((x,y)=>x.date<y.date?-1:x.date>y.date?1:0);
 const lrow = (open, inner, cls) => `<button class="lrow${cls?' '+cls:''}" data-open="${esc(open)}">${inner}<span class="chev" aria-hidden="true">›</span></button>`;
 
@@ -1049,8 +1063,8 @@ const SHEETS = {
   sessie(key){
     const p = allSessions().find(x=>sesKey(x)===key); if(!p) return null;
     const st = {done:'gedaan', today:'vandaag', open:'nog te doen deze week', missed:'niet gelogd', todo:''}[p.status];
-    return {title:p.title, sub:fmtDate(p.date)+(st?' · '+st:''),
-      body: p.kt ? `<section class="card">${strengthBlock(p, true, true)}</section>` : sessionDetail(p)};
+    return {title:p.title, sub:fmtDate(p.date)+(p.orig?', stond op '+fmtDate(p.orig):'')+(st?' · '+st:''),
+      body: p.kt ? `<section class="card">${strengthBlock(p, true, true)}</section>`+moveBlock(p) : sessionDetail(p)+moveBlock(p)};
   },
   week(n){
     const w = DATA.weeks.find(x=>x.n===Number(n)); if(!w) return null;
@@ -1658,7 +1672,7 @@ function watchText(p, lthr){
 /* wedstrijden blijven weg: die start je op het horloge als gewone loop. Een open training van
    eerder deze week kun je los versturen en komt dan op vandaag, omdat Garmin alleen vooruit kijkt. */
 const watchable = p => !p.kt && p.kind!=='race' && !!(p.seg||[]).length && (p.status==='todo'||p.status==='today'||p.status==='open');
-const watchEvent = (p, lthr) => ({category:'WORKOUT', type:'Run', external_id:ICU_ID+p.date, name:p.title,
+const watchEvent = (p, lthr) => ({category:'WORKOUT', type:'Run', external_id:ICU_ID+planDate(p), name:p.title,
   start_date_local:(p.date<TODAY_ISO?TODAY_ISO:p.date)+'T00:00:00', description:watchText(p, lthr)});
 /* stuurt de trainingen en geeft terug hoeveel er goed zijn aangekomen. Met all ruimt hij ook op wat de
    app eerder stuurde en niet meer in het schema staat; andere afspraken in de agenda blijven staan. */
@@ -1666,13 +1680,13 @@ async function sendToWatch(ps, all){
   const lthr = await icuLthr(), events = ps.map(p=>watchEvent(p, lthr));
   const res = events.length ? await icu('POST','events/bulk?upsert=true', events) : [];
   const bad = ps.filter(p=>{
-    const e = res.find(x=>x.external_id===ICU_ID+p.date);
+    const e = res.find(x=>x.external_id===ICU_ID+planDate(p));
     const got = (e && e.workout_doc && e.workout_doc.steps)||[], want = watchSteps(p);
     return got.length!==want.length || want.some((w,i)=>!got[i].hr ||
       (w.dist ? Math.abs(got[i].distance-w.dist*1000)>1 : got[i].duration!==w.sec));
   });
   if(all){
-    const keep = new Set(DATA.plan.filter(p=>p.kind!=='race').map(p=>ICU_ID+p.date));
+    const keep = new Set(DATA.plan.filter(p=>p.kind!=='race').map(p=>ICU_ID+planDate(p)));
     const there = await icu('GET','events?oldest='+TODAY_ISO+'&newest='+addDays(TODAY_ISO,365));
     const old = there.filter(e=>(e.external_id||'').startsWith(ICU_ID) && !keep.has(e.external_id));
     if(old.length) await icu('PUT','events/bulk-delete', old.map(e=>({id:e.id})));
@@ -1691,18 +1705,47 @@ function watchSection(){
     <p class="small" id="w-msg" role="status" style="margin:10px 0 0"></p>
     <div class="note tiny">Garmin krijgt steeds de eerstvolgende zeven dagen. De rest volgt vanzelf. De sleutel blijft in deze browser en gaat alleen naar Intervals.icu.</div>`;
 }
+/* verplaatsen kan zolang de training nog niet gedaan is; een wedstrijd ligt vast */
+function moveBlock(p){
+  if(p.kind==='race' || !['todo','today','open'].includes(p.status)) return '';
+  return `<section class="card"><h2>Andere datum</h2>
+    <label class="f">Datum<input class="f" id="m-date" type="date" min="${TODAY_ISO}" max="${DATA.weeks[DATA.weeks.length-1].to}" value="${p.date}"></label>
+    <button class="btn ghost" id="m-save">Verplaatsen</button>
+    ${p.orig?`<button class="btn ghost" id="m-undo">Terug naar ${fmtDate(p.orig)}</button>`:''}
+    <p class="small" id="m-msg" role="status" style="margin:10px 0 0"></p></section>`;
+}
 const watchButton = p => LS.get('icu',{}).key && watchable(p)
   ? `<button class="btn" id="w-one">Zet op mijn horloge</button><p class="small" id="w-msg" role="status" style="margin:10px 0 0"></p>` : '';
 function wireWatch(kind){
   /* het antwoord kan binnenkomen als de sheet al dicht is of iets anders toont */
   const el = id => document.getElementById(id), here = () => stack.length && stack[stack.length-1].kind===kind;
-  const msg = t => { const m = here() && el('w-msg'); if(m) m.textContent = t; };
+  const msg = (t, id) => { const m = here() && el(id||'w-msg'); if(m) m.textContent = t; };
   const redraw = () => { if(here()) drawSheet(panel.scrollTop); };
   const run = async (btn, wait, fn) => {
     btn.disabled = true; msg(wait);
     try{ msg(await fn()); }catch(e){ msg(e.message); }
     btn.disabled = false;
   };
+  const move = async to => {
+    const cur = allSessions().find(x=>'sessie:'+sesKey(x)===kind), all = LS.get('moves',{});
+    if(to===cur.date) return msg('De training staat al op deze datum.', 'm-msg');
+    if(to!==cur.orig){
+      if(!to || to<TODAY_ISO || !DATA.weeks.some(w=>to>=w.from && to<=w.to)) return msg('Kies een datum vanaf vandaag, binnen het schema.', 'm-msg');
+      if(DATA.plan.some(x=>x.kind==='race' && x.date===to)) return msg('Op die dag loop je een wedstrijd. Kies een andere datum.', 'm-msg');
+      all[sesKey(cur)] = to;
+    } else delete all[sesKey(cur)];
+    LS.set('moves', all); buildNext(); render(); redraw();
+    const p = allSessions().find(x=>'sessie:'+sesKey(x)===kind);
+    const other = allSessions().find(x=>x.date===to && sesKey(x)!==sesKey(p));
+    const done = 'Verplaatst naar '+fmtDate(to)+'.'+(other ? ' Daar staat ook: '+other.title+'.' : '');
+    msg(done, 'm-msg');
+    if(!LS.get('icu',{}).key || !watchable(p)) return;
+    msg(done+' Bezig met doorsturen naar je horloge…', 'm-msg');
+    try{ await sendToWatch([p], false); msg(done+' Synchroniseer je horloge met Garmin Connect voor de nieuwe datum.', 'm-msg'); }
+    catch(e){ msg(done+' Doorsturen naar je horloge lukte niet. '+e.message, 'm-msg'); }
+  };
+  if(el('m-save')) el('m-save').onclick = ()=>move(el('m-date').value);
+  if(el('m-undo')) el('m-undo').onclick = ()=>move(allSessions().find(x=>'sessie:'+sesKey(x)===kind).orig);
   if(el('w-one')) el('w-one').onclick = e => run(e.currentTarget, 'Bezig met versturen…', async ()=>{
     const p = allSessions().find(x=>'sessie:'+sesKey(x)===kind);
     await sendToWatch([p], false);
