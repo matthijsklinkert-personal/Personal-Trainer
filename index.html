@@ -931,6 +931,7 @@ function sessionDetail(p){
     ${zoneBar(band, bc ? bc.blocks.map(b=>b.hr) : (!isQuality && a && a.hr ? [Math.round(a.hr)] : []))}
     ${segList(p)}
     ${p.note?`<div class="note"><strong>Racekaart.</strong> ${esc(p.note)}</div>`:''}
+    ${watchButton(p)}
   </section>`;
   let h = '';
   if(a){
@@ -1453,6 +1454,8 @@ function settingsSheet(){
     ${cfg.token||live.length?'<button class="btn ghost" id="s-clear">Koppeling wissen</button>':''}
     <div class="note tiny">Je secret blijft in de opslag van deze browser en wordt alleen naar Strava zelf gestuurd. Dat is werkbaar voor een app die alleen jij gebruikt; ga je 'm delen, dan hoort de tokenwissel achter een eigen servertje.</div>
     <hr class="sep">
+    ${watchSection()}
+    <hr class="sep">
     <p class="tiny muted">Basisdata gegenereerd op ${DATA.generated} uit de Garmin-export van 9 augustus 2026 en Strava. Alle output is een startpunt, geen medisch advies.</p>`;
 }
 function wireSheet(kind){
@@ -1468,6 +1471,7 @@ function wireSheet(kind){
     };
     return;
   }
+  wireWatch(kind);
   panel.querySelectorAll('[data-theme-set]').forEach(b=> b.onclick = ()=>{
     const v=b.dataset.themeSet; LS.set('theme',v); applyTheme();
     panel.querySelectorAll('[data-theme-set]').forEach(x=>x.setAttribute('aria-pressed', x.dataset.themeSet===v));
@@ -1582,6 +1586,147 @@ async function syncStrava(loud){
     if(n) render();
     if(loud) setTimeout(()=>alert(mapped.length+' activiteiten opgehaald'+(n?', met de rondes van '+n+' nieuwe loop'+(n===1?'':'jes'):'')+'.'),100);
   }catch(err){ if(loud) alert('Synchroniseren mislukt: '+err.message); }
+}
+
+/* ---------- Garmin-horloge via Intervals.icu ----------
+   Garmin neemt geen trainingen rechtstreeks aan van een persoonlijke app. Intervals.icu doet dat wel:
+   de app zet elke loop daar in de agenda, Intervals.icu zet de eerstvolgende zeven dagen door naar
+   Garmin Connect en het horloge haalt ze daar op. De API-sleutel blijft in de browseropslag.
+
+   Hartslagdoelen gaan mee als percentage van de drempel, omdat Intervals.icu geen vaste slagen
+   aanneemt. De app leest daarom eerst welke drempel dáár staat en rekent daarmee terug, zodat op het
+   horloge de slagen uit het schema verschijnen. hr=1s laat het horloge naar de actuele hartslag
+   kijken in plaats van naar het rondegemiddelde. */
+const ICU = 'https://intervals.icu/api/v1/athlete/0/';
+const ICU_ID = 'personal-trainer-';
+const HR_FREE = 100;   // ondergrens als er alleen een plafond geldt
+async function icu(method, path, body){
+  let r;
+  try{
+    r = await fetch(ICU+path, {method, headers:Object.assign({Authorization:'Basic '+btoa('API_KEY:'+LS.get('icu',{}).key)},
+      body?{'Content-Type':'application/json'}:{}), body: body?JSON.stringify(body):undefined});
+  }catch(e){ throw new Error('Intervals.icu is niet bereikbaar. Controleer je verbinding en probeer het opnieuw.'); }
+  if(r.status===401 || r.status===403) throw new Error('Intervals.icu weigert de API-sleutel. Kopieer hem opnieuw.');
+  if(!r.ok) throw new Error('Intervals.icu gaf foutcode '+r.status+'.');
+  return r.json();
+}
+async function icuLthr(){
+  const run = (await icu('GET','sport-settings')).find(x=>(x.types||[]).includes('Run'));
+  if(!run || !(run.lthr>0)) throw new Error('Bij Intervals.icu staat nog geen drempelhartslag voor hardlopen. Vul daar '+DATA.profile.lthr+' in en probeer het opnieuw.');
+  return run.lthr;
+}
+/* De stappen voor het horloge: {cue, dist of sec, lo, hi, kind}. Bij kwaliteitsblokken leidt het tempo
+   en is de hartslag een plafond, dus de ondergrens ligt daar laag: anders piept het horloge aan het
+   begin van elk blok. In- en uitlopen en dribbelen krijgen om dezelfde reden een ruime band. */
+function watchSteps(p){
+  const seg = p.seg||[], out = [], rest = seg.find(s=>s.k==='dribbel');
+  const [lo,hi] = ((p.blocks && p.blocks.band) || p.band).split('-').map(Number);
+  const free = {lo:HR_FREE, hi};
+  seg.forEach(s=>{
+    if(s===rest && seg.some(x=>SEGMAIN[x.k])) return;
+    const st = /(\d+)× 20 sec strides/.exec(s.txt);
+    if(SEGMAIN[s.k]){
+      const n = reps(s), r = rest ? reps(rest) : 0;
+      const m = /^\d+× ([\d,]+) (km|min)/.exec(s.txt), v = m ? Number(m[1].replace(',','.')) : 0;
+      const size = !m ? {sec:Math.round(s.min/n*60)} : m[2]==='km' ? {dist:v} : {sec:Math.round(v*60)};
+      const pc = p.blocks && p.blocks.pace ? ' op '+p.blocks.pace.replace(/:/g,'.').replace('–',' tot ')+' per km' : '';
+      for(let i=0;i<n;i++){
+        out.push(Object.assign({cue:'Blok '+(i+1)+' van '+n+pc, kind:'active'}, size, pc?free:{lo,hi}));
+        if(i<r) out.push(Object.assign({cue:'Dribbelen', sec:Math.round(rest.min/r*60), kind:'recovery'}, free));
+      }
+    } else if(st && s.min>Number(st[1])){
+      const n = Number(st[1]);
+      out.push({cue:'Rustig', dist:Math.round(s.km*(s.min-n)/s.min*10)/10, lo, hi, kind:'active'});
+      for(let i=0;i<n;i++) out.push({cue:'Stride '+(i+1)+' van '+n, sec:20, lo:HR_FREE, hi:DATA.profile.maxhr, kind:'active'},
+        {cue:'Rustig dribbelen', sec:40, lo:HR_FREE, hi:DATA.profile.maxhr, kind:'recovery'});
+    } else if(s.k==='rustig'){
+      const cap = /eerste 30 min onder (\d+)/.exec(s.txt);
+      out.push({cue:cap?'Eerst onder '+cap[1]+' rustig':'Rustig', dist:s.km, lo:lo<=120?HR_FREE:lo, hi, kind:'active'});
+    } else out.push(Object.assign({cue:{in:'Inlopen',uit:'Uitlopen'}[s.k]||'Dribbelen', sec:Math.round(s.min*60),
+      kind:{in:'warmup',uit:'cooldown'}[s.k]||'recovery'}, free));
+  });
+  return out;
+}
+function watchText(p, lthr){
+  const pct = v => String(Math.round(v/lthr*1000)/10);
+  return watchSteps(p).map(x=>{
+    const m = Math.floor((x.sec||0)/60), s = (x.sec||0)%60;
+    const size = x.dist ? x.dist+'km' : (m?m+'m':'')+(s?s+'s':'');
+    return `- ${x.cue} ${size} ${pct(x.lo)}-${pct(x.hi)}% LTHR hr=1s intensity=${x.kind}`;
+  }).join('\n');
+}
+/* wedstrijden blijven weg: die start je op het horloge als gewone loop. Een open training van
+   eerder deze week kun je los versturen en komt dan op vandaag, omdat Garmin alleen vooruit kijkt. */
+const watchable = p => !p.kt && p.kind!=='race' && !!(p.seg||[]).length && (p.status==='todo'||p.status==='today'||p.status==='open');
+const watchEvent = (p, lthr) => ({category:'WORKOUT', type:'Run', external_id:ICU_ID+p.date, name:p.title,
+  start_date_local:(p.date<TODAY_ISO?TODAY_ISO:p.date)+'T00:00:00', description:watchText(p, lthr)});
+/* stuurt de trainingen en geeft terug hoeveel er goed zijn aangekomen. Met all ruimt hij ook op wat de
+   app eerder stuurde en niet meer in het schema staat; andere afspraken in de agenda blijven staan. */
+async function sendToWatch(ps, all){
+  const lthr = await icuLthr(), events = ps.map(p=>watchEvent(p, lthr));
+  const res = events.length ? await icu('POST','events/bulk?upsert=true', events) : [];
+  const bad = ps.filter(p=>{
+    const e = res.find(x=>x.external_id===ICU_ID+p.date);
+    const got = (e && e.workout_doc && e.workout_doc.steps)||[], want = watchSteps(p);
+    return got.length!==want.length || want.some((w,i)=>!got[i].hr ||
+      (w.dist ? Math.abs(got[i].distance-w.dist*1000)>1 : got[i].duration!==w.sec));
+  });
+  if(all){
+    const keep = new Set(DATA.plan.filter(p=>p.kind!=='race').map(p=>ICU_ID+p.date));
+    const there = await icu('GET','events?oldest='+TODAY_ISO+'&newest='+addDays(TODAY_ISO,365));
+    const old = there.filter(e=>(e.external_id||'').startsWith(ICU_ID) && !keep.has(e.external_id));
+    if(old.length) await icu('PUT','events/bulk-delete', old.map(e=>({id:e.id})));
+  }
+  if(bad.length) throw new Error('Deze trainingen zijn niet goed aangekomen: '+bad.map(p=>fmtDate(p.date)).join(', ')+'. Kijk ze na in de agenda van Intervals.icu.');
+  return ps.length;
+}
+function watchSection(){
+  const on = !!LS.get('icu',{}).key, sent = LS.get('icuSent', null);
+  return `<h2 style="font-size:16px">Garmin-horloge</h2>
+    <p class="small sec" style="margin:-6px 0 0">${sent ? 'Alle trainingen verstuurd op '+fmtDate(sent)+'. Stuur opnieuw als het schema wijzigt.' : on ? 'De sleutel is opgeslagen.' : 'Nog niet gekoppeld.'}</p>
+    <div class="note">Je trainingen gaan via <strong>Intervals.icu</strong> naar Garmin Connect en je horloge. Regel daar bij <em>Settings</em> eenmalig drie dingen: koppel Garmin met <em>Upload planned workouts</em> aan, vul bij hardlopen drempelhartslag <strong class="num">${DATA.profile.lthr}</strong> in en maak onder <em>Developer Settings</em> een API-sleutel.</div>
+    <label class="f">API-sleutel<input class="f" id="w-key" type="password" autocomplete="off" value="${esc(LS.get('icu',{}).key||'')}" placeholder="••••••••"></label>
+    <button class="btn${on?' ghost':''}" id="w-save">Opslaan en controleren</button>
+    ${on?'<button class="btn" id="w-all">Stuur alle trainingen</button><button class="btn ghost" id="w-clear">Sleutel wissen</button>':''}
+    <p class="small" id="w-msg" role="status" style="margin:10px 0 0"></p>
+    <div class="note tiny">Garmin krijgt steeds de eerstvolgende zeven dagen. De rest volgt vanzelf. De sleutel blijft in deze browser en gaat alleen naar Intervals.icu.</div>`;
+}
+const watchButton = p => LS.get('icu',{}).key && watchable(p)
+  ? `<button class="btn" id="w-one">Zet op mijn horloge</button><p class="small" id="w-msg" role="status" style="margin:10px 0 0"></p>` : '';
+function wireWatch(kind){
+  /* het antwoord kan binnenkomen als de sheet al dicht is of iets anders toont */
+  const el = id => document.getElementById(id), here = () => stack.length && stack[stack.length-1].kind===kind;
+  const msg = t => { const m = here() && el('w-msg'); if(m) m.textContent = t; };
+  const redraw = () => { if(here()) drawSheet(panel.scrollTop); };
+  const run = async (btn, wait, fn) => {
+    btn.disabled = true; msg(wait);
+    try{ msg(await fn()); }catch(e){ msg(e.message); }
+    btn.disabled = false;
+  };
+  if(el('w-one')) el('w-one').onclick = e => run(e.currentTarget, 'Bezig met versturen…', async ()=>{
+    const p = allSessions().find(x=>'sessie:'+sesKey(x)===kind);
+    await sendToWatch([p], false);
+    return dayDiff(p.date,TODAY_ISO)<7 ? 'Verstuurd. Synchroniseer je horloge met Garmin Connect.' : 'Verstuurd. Een week van tevoren gaat hij door naar Garmin.';
+  });
+  if(el('w-save')) el('w-save').onclick = e => run(e.currentTarget, 'Bezig met controleren…', async ()=>{
+    const key = el('w-key').value.trim();
+    if(!/^[\x21-\x7e]+$/.test(key)) throw new Error('Vul eerst je API-sleutel in.');
+    const before = LS.get('icu', null);
+    LS.set('icu',{key});
+    let text;
+    try{ text = 'De koppeling werkt. Drempelhartslag bij Intervals.icu: '+await icuLthr()+'.'; }
+    catch(err){
+      if(/weigert/.test(err.message)){ before ? LS.set('icu',before) : LS.del('icu'); throw err; }
+      text = err.message;
+    }
+    redraw(); return text;
+  });
+  if(el('w-all')) el('w-all').onclick = e => run(e.currentTarget, 'Bezig met versturen…', async ()=>{
+    const n = await sendToWatch(planWithActual().filter(p=>watchable(p) && p.status!=='open'), true);
+    LS.set('icuSent', TODAY_ISO); redraw();
+    return n+' trainingen verstuurd. Synchroniseer je horloge met Garmin Connect.';
+  });
+  if(el('w-clear')) el('w-clear').onclick = ()=>{ LS.del('icu'); LS.del('icuSent'); redraw(); };
 }
 
 /* ---------- boot ---------- */
